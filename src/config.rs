@@ -8,6 +8,10 @@
 //! # action = sequence or [sequences], nvim notation; replaces that action's defaults.
 //! down = ["n", "<Down>"]
 //!
+//! [keys.bookmarks]
+//! # a pane's own keys: `keymap(&table, "keys.bookmarks")`, same notation, same action names.
+//! down = "j"
+//!
 //! [colors]
 //! # "#rrggbb". Names and defaults from the system palette (Nord-based):
 //! # bg surface panel faint text_dim text_header text text_bright primary
@@ -57,36 +61,50 @@ pub fn parse(text: &str, name: &str, errors: &mut Vec<String>) -> Option<toml::T
     }
 }
 
-/// The keymap from `[section]`: action = sequence or [sequences].
+/// The keymap from `[section]`: action = sequence or [sequences]. Sections nest, so an app with
+/// panes has one map per pane: `[keys]` is `keymap(&table, "keys")` and `[keys.bookmarks]` is
+/// `keymap(&table, "keys.bookmarks")`. A section that isn't there changes nothing, so each keeps
+/// its action's defaults; a table among the actions is another section, not a binding.
 pub fn keymap<A: Action>(
     table: &toml::Table,
     section: &str,
     errors: &mut Vec<String>,
 ) -> Keymap<A> {
     let mut overrides: HashMap<String, Vec<String>> = HashMap::new();
-    if let Some(keys) = table.get(section) {
-        match keys.as_table() {
-            Some(keys) => {
-                for (action, value) in keys {
-                    let seqs = match value {
-                        toml::Value::String(s) => Some(vec![s.clone()]),
-                        toml::Value::Array(a) => a
-                            .iter()
-                            .map(|v| v.as_str().map(str::to_string))
-                            .collect::<Option<Vec<_>>>(),
-                        _ => None,
-                    };
-                    match seqs {
-                        Some(seqs) => {
-                            overrides.insert(action.clone(), seqs);
-                        }
-                        None => errors.push(format!(
-                            "[{section}] {action}: expected a string or a list of strings"
-                        )),
-                    }
-                }
+    let mut here = table;
+    for step in section.split('.') {
+        let Some(value) = here.get(step) else {
+            // no such section: the defaults, as with an empty one
+            let (map, e) = Keymap::with_overrides(&overrides, section);
+            errors.extend(e);
+            return map;
+        };
+        match value.as_table() {
+            Some(t) => here = t,
+            None => {
+                errors.push(format!("[{section}] must be a table"));
+                return Keymap::with_overrides(&overrides, section).0;
             }
-            None => errors.push(format!("[{section}] must be a table")),
+        }
+    }
+    for (action, value) in here {
+        let seqs = match value {
+            toml::Value::String(s) => Some(vec![s.clone()]),
+            toml::Value::Array(a) => a
+                .iter()
+                .map(|v| v.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>(),
+            // a section of its own, read by a keymap of its own
+            toml::Value::Table(_) => continue,
+            _ => None,
+        };
+        match seqs {
+            Some(seqs) => {
+                overrides.insert(action.clone(), seqs);
+            }
+            None => errors.push(format!(
+                "[{section}] {action}: expected a string or a list of strings"
+            )),
         }
     }
     let (map, e) = Keymap::with_overrides(&overrides, section);
@@ -197,6 +215,37 @@ mod tests {
         assert_eq!(colors.primary, Color::Rgb(255, 0, 0));
         assert_eq!(colors.bg, Colors::default().bg);
         assert!(mouse);
+    }
+
+    #[test]
+    fn a_section_inside_a_section_is_a_map_of_its_own() {
+        let mut errors = Vec::new();
+        let table = parse(
+            r##"
+            [keys]
+            down = "j"
+            [keys.bookmarks]
+            down = "n"
+            quit = "x"
+            "##,
+            "test.toml",
+            &mut errors,
+        )
+        .unwrap();
+        let main: Keymap<Nav> = keymap(&table, "keys", &mut errors);
+        let pane: Keymap<Nav> = keymap(&table, "keys.bookmarks", &mut errors);
+        let nowhere: Keymap<Nav> = keymap(&table, "keys.nope", &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(action_for(&main, "j"), Some(Nav::Down));
+        assert_eq!(action_for(&main, "n"), None, "the pane's keys aren't the waterfall's");
+        assert_eq!(action_for(&pane, "n"), Some(Nav::Down));
+        assert_eq!(action_for(&pane, "x"), Some(Nav::Quit));
+        assert_eq!(action_for(&pane, "q"), None, "replaced, not added to");
+        assert_eq!(
+            action_for(&nowhere, "n"),
+            Some(Nav::Down),
+            "a section that isn't there keeps the defaults"
+        );
     }
 
     #[test]
